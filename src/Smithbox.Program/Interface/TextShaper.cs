@@ -53,20 +53,57 @@ public static class TextShaper
             return cached;
 
         var lines = text.Replace("\r\n", "\n").Split('\n');
+        var result = new StringBuilder(text.Length + 8);
 
         for (int i = 0; i < lines.Length; i++)
         {
-            lines[i] = ShapeLine(lines[i]);
+            if (i > 0)
+                result.Append('\n');
+
+            if (ContainsRtl(lines[i]))
+            {
+                var (chars, _) = ShapeLineTracked(lines[i]);
+                result.Append(chars);
+            }
+            else
+            {
+                result.Append(lines[i]);
+            }
         }
 
-        var result = string.Join("\n", lines);
+        var shaped = result.ToString();
 
         if (Cache.Count >= MaxCacheEntries)
             Cache.Clear();
 
-        Cache[text] = result;
+        Cache[text] = shaped;
 
-        return result;
+        return shaped;
+    }
+
+    /// <summary>
+    /// Shapes a single line (no line break) and reports where each of the resulting characters came
+    /// from, so an editor can map its caret and selection through the reordering. A left-to-right
+    /// line is returned unchanged with the identity map.
+    /// </summary>
+    public static string ShapeLineWithMap(string line, out int[] visualToLogical)
+    {
+        if (!ContainsRtl(line))
+        {
+            visualToLogical = new int[line.Length];
+
+            for (int i = 0; i < line.Length; i++)
+            {
+                visualToLogical[i] = i;
+            }
+
+            return line;
+        }
+
+        var (chars, sources) = ShapeLineTracked(line);
+        visualToLogical = sources;
+
+        return new string(chars);
     }
 
     private static readonly Dictionary<string, string> Cache = new();
@@ -77,7 +114,19 @@ public static class TextShaper
         if (!ContainsRtl(line))
             return line;
 
-        return Reorder(ApplyJoining(line));
+        var (chars, _) = ShapeLineTracked(line);
+
+        return new string(chars);
+    }
+
+    private static (char[] Chars, int[] Sources) ShapeLineTracked(string line)
+    {
+        var chars = new List<char>(line.Length);
+        var sources = new List<int>(line.Length);
+
+        ApplyJoiningTracked(line, chars, sources);
+
+        return ReorderTracked(chars, sources);
     }
 
     #region Joining
@@ -233,10 +282,8 @@ public static class TextShaper
         return false;
     }
 
-    private static string ApplyJoining(string line)
+    private static void ApplyJoiningTracked(string line, List<char> chars, List<int> sources)
     {
-        var sb = new StringBuilder(line.Length);
-
         for (int i = 0; i < line.Length; i++)
         {
             var c = line[i];
@@ -248,28 +295,30 @@ public static class TextShaper
             // Lam followed by an alef is a single ligature
             if (c == '\u0644' && i + 1 < line.Length && TryLamAlef(line[i + 1], out var iso, out var fin))
             {
-                sb.Append(JoinsWithPrevious(line, i) ? fin : iso);
+                chars.Add(JoinsWithPrevious(line, i) ? fin : iso);
+                sources.Add(i);
                 i++;
                 continue;
             }
 
             if (!FormTable.TryGetValue(c, out var forms))
             {
-                sb.Append(c);
+                chars.Add(c);
+                sources.Add(i);
                 continue;
             }
 
             var joinedBefore = JoinsWithPrevious(line, i);
             var joinedAfter = forms.Dual && JoinsWithNext(line, i);
 
-            sb.Append(
+            chars.Add(
                 joinedBefore && joinedAfter ? forms.Medial :
                 joinedBefore ? forms.Final :
                 joinedAfter ? forms.Initial :
                 forms.Isolated);
-        }
 
-        return sb.ToString();
+            sources.Add(i);
+        }
     }
 
     private static bool TryLamAlef(char c, out char isolated, out char final)
@@ -324,23 +373,20 @@ public static class TextShaper
     /// run is also reversed (since ImGui draws left to right), while numbers and Latin runs keep their
     /// own order.
     /// </summary>
-    private static string Reorder(string line)
+    private static (char[] Chars, int[] Sources) ReorderTracked(List<char> chars, List<int> sources)
     {
-        var runs = new List<(StringBuilder Text, int Category)>();
-        var prefix = new StringBuilder();
+        var runs = new List<(int Start, int Length, int Category)>();
         var paragraphRtl = false;
         var directionKnown = false;
 
-        foreach (var c in line)
+        for (int i = 0; i < chars.Count; i++)
         {
-            var category = Categorize(c);
+            var category = Categorize(chars[i]);
 
             if (category == CatNeutral)
             {
                 if (runs.Count > 0)
-                    runs[^1].Text.Append(c);
-                else
-                    prefix.Append(c);
+                    runs[^1] = (runs[^1].Start, runs[^1].Length + 1, runs[^1].Category);
 
                 continue;
             }
@@ -351,59 +397,64 @@ public static class TextShaper
                 directionKnown = true;
             }
 
+            // A neutral prefix is part of the first run: Start stays at the first char
             if (runs.Count == 0)
-            {
-                var first = new StringBuilder(prefix.ToString());
-                first.Append(c);
-                runs.Add((first, category));
-            }
+                runs.Add((0, i + 1, category));
             else if (runs[^1].Category == category)
-            {
-                runs[^1].Text.Append(c);
-            }
+                runs[^1] = (runs[^1].Start, runs[^1].Length + 1, category);
             else
+                runs.Add((i, 1, category));
+        }
+
+        var outChars = new char[chars.Count];
+        var outSources = new int[chars.Count];
+        var position = 0;
+
+        void AppendForward(int start, int length)
+        {
+            for (int i = start; i < start + length; i++)
             {
-                runs.Add((new StringBuilder().Append(c), category));
+                outChars[position] = chars[i];
+                outSources[position] = sources[i];
+                position++;
+            }
+        }
+
+        void AppendReversed(int start, int length)
+        {
+            for (int i = start + length - 1; i >= start; i--)
+            {
+                outChars[position] = chars[i];
+                outSources[position] = sources[i];
+                position++;
             }
         }
 
         if (!paragraphRtl)
         {
             // Left-to-right line that merely contains Arabic words: only those words are reversed
-            var sb = new StringBuilder(line.Length);
-
-            foreach (var (text, category) in runs)
+            foreach (var (start, length, category) in runs)
             {
                 if (category == CatRtl)
-                    AppendReversed(sb, text);
+                    AppendReversed(start, length);
                 else
-                    sb.Append(text);
+                    AppendForward(start, length);
             }
 
-            return sb.ToString();
+            return (outChars, outSources);
         }
-
-        var result = new StringBuilder(line.Length);
 
         for (int r = runs.Count - 1; r >= 0; r--)
         {
-            var (text, category) = runs[r];
+            var (start, length, category) = runs[r];
 
             if (category == CatRtl)
-                AppendReversed(result, text);
+                AppendReversed(start, length);
             else
-                result.Append(text);
+                AppendForward(start, length);
         }
 
-        return result.ToString();
-    }
-
-    private static void AppendReversed(StringBuilder sb, StringBuilder text)
-    {
-        for (int i = text.Length - 1; i >= 0; i--)
-        {
-            sb.Append(text[i]);
-        }
+        return (outChars, outSources);
     }
 
     #endregion
